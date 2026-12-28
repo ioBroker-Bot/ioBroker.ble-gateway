@@ -37,12 +37,82 @@ export const ATT_DEFAULT_MTU = 23;
 /** Largest ATT MTU (an attribute value has at most 512 bytes). */
 export const ATT_MAX_MTU = 517;
 
+// Noble's Raw HCI Gatt constructor defaults to 256 when a late successful
+// HCI connection event no longer matches an in-flight connection request.
+const NOBLE_DEFAULT_DESIRED_MTU = 256;
+const LATE_MTU_WINDOW_MS = 5000;
+const MAX_MTU_INTENTS = 64;
+
+interface MtuIntent {
+    mtu: number;
+    expires: number;
+}
+
+/** One isolated raw-controller worker's short-lived explicit MTU requests. */
+export class RecentMtuRequests {
+    private readonly intents = new Map<string, MtuIntent>();
+
+    public constructor(private readonly now: () => number = Date.now) {}
+
+    /** Forget an old request immediately when a subsequent caller omits MTU. */
+    public clear(address: string): void {
+        this.intents.delete(address.toLowerCase());
+    }
+
+    /** Record immediately before connect; only the same attempt may settle it. */
+    public begin(address: string, mtu: number | undefined, connectMs: number): (succeeded: boolean) => void {
+        const key = address.toLowerCase();
+        this.intents.delete(key);
+        if (mtu === undefined || !Number.isInteger(mtu) || mtu < ATT_DEFAULT_MTU || mtu > ATT_MAX_MTU) {
+            return () => undefined;
+        }
+        const now = this.now();
+        for (const [candidate, intent] of this.intents) {
+            if (intent.expires <= now) {
+                this.intents.delete(candidate);
+            }
+        }
+        if (this.intents.size >= MAX_MTU_INTENTS) {
+            this.intents.delete(this.intents.keys().next().value!);
+        }
+        const intent = { mtu, expires: now + Math.max(0, Math.min(60000, connectMs)) + LATE_MTU_WINDOW_MS };
+        this.intents.set(key, intent);
+        return (succeeded: boolean): void => {
+            if (this.intents.get(key) !== intent) {
+                return;
+            }
+            if (succeeded) {
+                this.intents.delete(key);
+            } else {
+                intent.expires = Math.min(intent.expires, this.now() + LATE_MTU_WINDOW_MS);
+            }
+        };
+    }
+
+    /** A single initial MTU exchange may consume the exact device's request. */
+    public take(address: string): number | undefined {
+        if (typeof address !== 'string') {
+            return undefined;
+        }
+        const key = address.toLowerCase();
+        const intent = this.intents.get(key);
+        this.intents.delete(key);
+        return intent && intent.expires > this.now() ? intent.mtu : undefined;
+    }
+}
+
 const PATCHED = Symbol.for('iobroker.ble-gateway.noble-hci-patch');
 
 /** The part of noble's HCI `Gatt` instance the GATT proxy uses. */
 export interface HciGattEvents {
-    on(event: 'attError', listener: (address: string, info: AttErrorInfo) => void): unknown;
-    removeListener(event: 'attError', listener: (address: string, info: AttErrorInfo) => void): unknown;
+    on(
+        event: 'attError' | 'attSecurityRequired' | 'attSecurityResolved',
+        listener: (address: string, info: AttErrorInfo) => void,
+    ): unknown;
+    removeListener(
+        event: 'attError' | 'attSecurityRequired' | 'attSecurityResolved',
+        listener: (address: string, info: AttErrorInfo) => void,
+    ): unknown;
     /** ATT MTU of the link. */
     _mtu?: number;
 }
@@ -129,9 +199,15 @@ function startQueued(gatt: HciGatt): void {
  * Patch the prototype of noble's HCI `Gatt` (see the header). Idempotent.
  *
  * @param gattPrototype `require('@stoprocent/noble/lib/hci-socket/gatt.js').prototype`
+ * @param recentMtu optional one-time lookup scoped to the isolated raw worker
+ * @param onRestoredMtu optional sanitized diagnostic for a changed late request
  * @returns false if noble's internals differ from what the patch expects (nothing was changed)
  */
-export function applyNobleHciPatch(gattPrototype: unknown): boolean {
+export function applyNobleHciPatch(
+    gattPrototype: unknown,
+    recentMtu?: (address: string) => number | undefined,
+    onRestoredMtu?: (mtu: number) => void,
+): boolean {
     if (!gattPrototype || (typeof gattPrototype !== 'object' && typeof gattPrototype !== 'function')) {
         return false;
     }
@@ -158,6 +234,8 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
     const longWrites = new WeakMap<Buffer, LongWrite>();
     // Commands the patch queues itself: their errors are nobody's business.
     const internal = new WeakSet<Buffer>();
+    // Keep the original ATT error while noble attempts link encryption for this command.
+    const securityRequired = new WeakMap<Buffer, AttErrorInfo>();
     // Requests the device rejected until the link is encrypted.
     const awaitingEncryption = new WeakSet<Buffer>();
 
@@ -165,6 +243,25 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
     const originalOnAclStreamData = proto.onAclStreamData as (this: HciGatt, cid: number, data: Buffer) => void;
 
     proto.exchangeMtu = function (this: HciGatt): void {
+        // A late successful connection may be adopted after Noble lost its
+        // pending parameters. Restore the explicit request only when Noble
+        // substituted its default. Normal non-default requests are retained.
+        // Consume only an exchange that lost its native parameters. A
+        // normal 333-byte exchange may precede a later duplicate/default
+        // completion if Noble subsequently reports this attempt as failed.
+        const intended = this._desired_mtu === NOBLE_DEFAULT_DESIRED_MTU ? recentMtu?.(this._address) : undefined;
+        if (
+            this._desired_mtu === NOBLE_DEFAULT_DESIRED_MTU &&
+            intended !== undefined &&
+            Number.isInteger(intended) &&
+            intended >= ATT_DEFAULT_MTU &&
+            intended <= ATT_MAX_MTU
+        ) {
+            this._desired_mtu = intended;
+            if (intended !== NOBLE_DEFAULT_DESIRED_MTU) {
+                onRestoredMtu?.(intended);
+            }
+        }
         this._queueCommand(this.mtuRequest(this._desired_mtu), (data: Buffer) => {
             if (data[0] === ATT_OP_MTU_RESP && data.length >= 3) {
                 const peerMtu = data.readUInt16LE(1);
@@ -200,6 +297,14 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
 
     proto.onAclStreamData = function (this: HciGatt, cid: number, data: Buffer): void {
         const cmd = this._currentCommand;
+        if (cid === ATT_CID && cmd?.callback && Buffer.isBuffer(data)) {
+            // A successful retry resolves this exact request, not the next operation.
+            const pending = securityRequired.get(cmd.buffer);
+            if (pending && data[0] === cmd.buffer[0] + 1) {
+                securityRequired.delete(cmd.buffer);
+                this.emit('attSecurityResolved', this._address, pending);
+            }
+        }
         if (
             cid !== ATT_CID ||
             !cmd ||
@@ -219,6 +324,13 @@ export function applyNobleHciPatch(gattPrototype: unknown): boolean {
         ) {
             // noble encrypts the link, then the request is sent again (onAclStreamEncrypt)
             awaitingEncryption.add(cmd.buffer);
+            // Report the reason but preserve noble's automatic link encryption and retry.
+            // Never reject a request merely because encryption was needed.
+            if (!internal.has(cmd.buffer)) {
+                const info: AttErrorInfo = { requestOpcode: data[1], handle: data.readUInt16LE(2), code };
+                securityRequired.set(cmd.buffer, info);
+                this.emit('attSecurityRequired', this._address, info);
+            }
             originalOnAclStreamData.call(this, cid, data);
             return;
         }

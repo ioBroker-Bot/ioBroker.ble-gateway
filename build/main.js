@@ -5,6 +5,9 @@ const node_fs_1 = require("node:fs");
 const scanner_1 = require("./lib/scanner");
 const hci_info_1 = require("./lib/hci-info");
 const gatt_proxy_1 = require("./lib/gatt-proxy");
+const raw_controller_client_1 = require("./lib/raw-controller-client");
+const bluez_pair_1 = require("./lib/bluez-pair");
+const bonding_status_1 = require("./lib/bonding-status");
 const noble_hci_patch_1 = require("./lib/noble-hci-patch");
 const subscription_table_1 = require("./lib/subscription-table");
 const uuid_1 = require("./lib/uuid");
@@ -23,6 +26,9 @@ const PERIPHERAL_FRESH_MS = 30000;
 const SCAN_SILENCE_MS = 60000;
 // A controller that stays lost this long makes the adapter restart itself.
 const POWER_LOSS_RESTART_MS = 15000;
+// Poll only BlueZ status while another client owns the released controller.
+const BONDING_RESUME_RETRY_MS = 2000;
+const BONDING_RESUME_WARN_MS = 5 * 60 * 1000;
 // The value of `hciDevice` for "no controller of its own, only remote radios".
 const NO_CONTROLLER = 'none';
 // "ble-gateway.0.radios.<id>.allowGatt" → "<id>"
@@ -201,6 +207,19 @@ function isEmptyFilter(f) {
 class BleGatewayAdapter extends adapter_core_1.Adapter {
     noble = null;
     scanner = null;
+    rawWorker;
+    bondingTask;
+    bondingAbort;
+    bondingAddress;
+    bondingOwner;
+    rawRecoveryRequired = false;
+    rawResumeDeferred;
+    rawResumeTimer;
+    rawResumeAbort;
+    rawResumeTask;
+    controllerRestartPending = false;
+    controllerProbePending = 0;
+    bondingEvidence = new Map();
     currentHci = -1;
     // Pending wait for noble's `poweredOn`, shared by concurrent ensureNoble() callers.
     poweringOn = null;
@@ -215,8 +234,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     subscriptionTable = new subscription_table_1.SubscriptionTable(this.subscriptions);
     // subscriberIds whose `.alive` foreign state we currently watch
     watchedAlive = new Set();
+    watchingAlive = new Map();
     // Active diagnostic-scan collector (admin "scan" button); null when idle.
     diag = null;
+    diagLocal = false;
     // Apps that scan for us (see lib/radios.ts).
     radios = new radios_1.RadioRegistry();
     // GATT connections through those apps (see lib/radio-gatt.ts).
@@ -264,10 +285,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             },
             timers: this,
             findPeripheral: (address, timeoutMs) => this.findPeripheral(address, timeoutMs),
-            suspendScan: () => this.scanner?.suspend() ?? Promise.resolve(),
+            suspendScan: () => this.scanner?.suspend?.() ?? Promise.resolve(),
             resumeScan: async () => {
                 try {
-                    await this.scanner?.resume();
+                    await this.scanner?.resume?.();
                 }
                 finally {
                     // Also if the scan did not come back: the pause no longer counts as active.
@@ -303,7 +324,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         if (this.stopping) {
             return;
         }
-        const localActive = Boolean(this.scanner?.isPoweredOn() &&
+        const localActive = Boolean(!this.rawRecoveryRequired &&
+            !this.rawResumeDeferred &&
+            this.scanner?.isPoweredOn() &&
             (this.scanner.isScanning() || this.gatt.size > 0 || (this.needsScan() && this.gatt.isHoldingScan())));
         const connected = this.noController() ? this.hasRemoteSource() : localActive || this.radioGatt.size > 0;
         await this.setStateAsync('info.connection', connected, true);
@@ -391,9 +414,19 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             }
         };
         // Stop the scan first, so the GATT pause ending in disconnectAll() does not restart it.
-        void Promise.resolve(this.scanner?.stop())
+        this.bondingAbort?.abort();
+        this.cancelRawResume();
+        void Promise.allSettled([this.bondingTask, this.rawResumeTask])
             .catch(() => undefined)
-            .then(() => this.gatt.disconnectAll())
+            .then(async () => {
+            if (this.rawWorker) {
+                await this.rawWorker.shutdown();
+            }
+            else {
+                await this.scanner?.stop();
+                await this.gatt.disconnectAll();
+            }
+        })
             .catch(() => undefined)
             .finally(finish);
     }
@@ -408,7 +441,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         const clientId = id.slice(ALIVE_PREFIX.length, id.length - ALIVE_SUFFIX.length);
         // alive removed (null) or turned false → the client is gone.
         if (!state || state.val === false) {
-            void this.dropClient(clientId);
+            void this.dropClient(clientId).catch(e => this.log.warn(`Could not finish Bluetooth client cleanup: ${e.message}`));
         }
     }
     // The user allowed a radio to connect devices, or took that back.
@@ -435,29 +468,133 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             await this.setStateAsync(id.slice(this.namespace.length + 1), allowed, true).catch(() => undefined);
         }
     }
+    // Local worker failure must not stop remote GATT cleanup. In particular,
+    // a local handover may be between its idle check and its observed exit.
+    async dropGattOwner(owner) {
+        const results = await Promise.allSettled([
+            Promise.resolve().then(() => this.gatt.dropOwner(owner)),
+            Promise.resolve().then(() => this.radioGatt.dropOwner(owner)),
+        ]);
+        let closed = 0;
+        let failed = false;
+        for (const [index, result] of results.entries()) {
+            if (result.status === 'fulfilled') {
+                closed += result.value;
+            }
+            else {
+                failed = true;
+                this.log.warn(`Could not close ${index === 0 ? 'local' : 'remote'} GATT links for ${owner}: ${String(result.reason)}`);
+            }
+        }
+        return { closed, failed };
+    }
     // Forget everything an instance had: subscriptions and GATT connections.
     async dropClient(clientId) {
-        if (this.hasSubscriber(clientId)) {
-            this.log.info(`Subscriber ${clientId} is no longer alive — dropping its subscriptions`);
-            await this.removeSubscriptionsFor(clientId);
+        if (this.bondingOwner === clientId) {
+            this.bondingAbort?.abort();
         }
-        const closed = (await this.gatt.dropOwner(clientId)) + (await this.radioGatt.dropOwner(clientId));
-        if (closed) {
-            this.log.info(`${clientId} is no longer alive — closed its ${closed} GATT connection(s)`);
+        for (const key of this.bondingEvidence.keys()) {
+            if (key.startsWith(`${clientId}::`)) {
+                this.bondingEvidence.delete(key);
+            }
         }
-        await this.suppliersGone(this.suppliers.senderGone(clientId), `${clientId} stopped`);
-        await this.maybeUnwatch(clientId);
+        try {
+            if (this.hasSubscriber(clientId)) {
+                this.log.info(`Subscriber ${clientId} is no longer alive — dropping its subscriptions`);
+                await this.removeSubscriptionsFor(clientId).catch(e => this.log.warn(`Could not finish subscription cleanup for ${clientId}: ${String(e)}`));
+            }
+            const [{ closed }] = await Promise.all([
+                this.dropGattOwner(clientId),
+                this.suppliersGone(this.suppliers.senderGone(clientId), `${clientId} stopped`).catch(e => this.log.warn(`Could not finish supplier cleanup for ${clientId}: ${String(e)}`)),
+            ]);
+            if (closed) {
+                this.log.info(`${clientId} is no longer alive — closed its ${closed} GATT connection(s)`);
+            }
+        }
+        finally {
+            await this.maybeUnwatch(clientId);
+        }
     }
     // ---- noble / scanner lifecycle ---------------------------------------
     // Create noble for `hciId` (once per process) and wait until the controller
     // is powered on. Safe to call concurrently: every caller resolves only after
     // `poweredOn`, not merely after the noble instance exists.
+    // Existing Linux raw-HCI binding, isolated in a child so its native socket
+    // can be released without restarting the adapter or disconnecting remote radios.
+    useIsolatedController() {
+        return (this.config.enableBonding === true &&
+            process.platform === 'linux' &&
+            !process.env.HCI_CHANNEL_USER &&
+            !this.noController());
+    }
+    canBond() {
+        if (!this.useIsolatedController() || this.noController() || this.rawRecoveryRequired) {
+            return false;
+        }
+        try {
+            require.resolve('dbus-next');
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+    async openIsolatedController(hciId) {
+        if (!this.rawWorker) {
+            this.rawWorker = new raw_controller_client_1.RawControllerClient({
+                log: (level, message) => this.log[level](message),
+                state: (powerChanged, connectionChanged) => {
+                    if (powerChanged && this.canRecoverController()) {
+                        this.handlePowerState(this.rawWorker.getPowerState());
+                    }
+                    if (connectionChanged || powerChanged) {
+                        this.connectionsChanged();
+                    }
+                },
+                push: (owner, command, message) => this.sendTo(owner, command, message),
+                advertisement: (adv, peripheral) => this.handleAdvertisement(adv, peripheral),
+                lost: error => {
+                    if (this.canRecoverController()) {
+                        this.log.warn(error.message);
+                        void this.restartForController('raw HCI worker exited unexpectedly');
+                    }
+                },
+            });
+            this.noble = this.rawWorker;
+            this.scanner = this.rawWorker;
+            this.gatt = this.rawWorker;
+            this.currentHci = hciId;
+            void (0, used_resources_1.claimBluetoothController)(this, hciId);
+            this.pruneTimer = this.setInterval(() => this.checkScanAlive(), PERIPHERAL_FRESH_MS);
+        }
+        await this.rawWorker.open(hciId);
+    }
     async ensureNoble(hciId) {
+        if (this.rawRecoveryRequired) {
+            throw new Error('Local Bluetooth controller recovery required; check BlueZ before restarting the gateway');
+        }
+        if (this.stopping || this.bondingTask || this.rawResumeDeferred) {
+            throw Object.assign(new Error('Local Bluetooth controller unavailable during bonding handover'), {
+                code: 'BONDING_BUSY',
+            });
+        }
         if (this.noble && this.currentHci !== hciId) {
             // The @stoprocent/noble HCI binding holds native socket state that
             // cannot be cleanly reset in-process. Switching controllers requires
             // a process restart.
             throw new Error(`Cannot switch to hci${hciId} in-process — please restart the adapter to apply the change.`);
+        }
+        if (this.useIsolatedController()) {
+            if (this.rawWorker?.isPoweredOn()) {
+                return;
+            }
+            if (!this.poweringOn) {
+                this.poweringOn = this.openIsolatedController(hciId).finally(() => {
+                    this.poweringOn = null;
+                });
+            }
+            await this.poweringOn;
+            return;
         }
         if (!this.noble) {
             const nobleModule = require('@stoprocent/noble');
@@ -522,18 +659,30 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     // Anything that needs advertisements right now: subscribers, the
     // diagnostic scan, or a gattConnect waiting for its device to show up.
     needsScan() {
-        return this.subscriptions.size > 0 || !!this.diag || this.discoveries.size > 0;
+        return this.subscriptions.size > 0 || this.diagLocal || this.discoveries.size > 0;
     }
     // Stop scanning when nothing needs the controller any more. Not gated on
     // isScanning(): a start may still be pending, and stop() is queued behind it.
     async maybeStopScanning() {
-        if (!this.needsScan() && this.scanner) {
+        if (!this.bondingTask &&
+            !this.rawResumeDeferred &&
+            !this.rawRecoveryRequired &&
+            !this.needsScan() &&
+            this.scanner) {
             await this.scanner.stop();
             await this.updateConnectionStatus();
         }
     }
     // Resolve the configured (or given) controller to its current hciX id.
     async resolveController(value = this.config.hciDevice) {
+        if (this.rawRecoveryRequired) {
+            throw new Error('Local Bluetooth controller recovery required; check BlueZ before restarting the gateway');
+        }
+        if (this.rawResumeDeferred || this.stopping) {
+            throw Object.assign(new Error('Local Bluetooth controller unavailable during bonding handover'), {
+                code: 'BONDING_BUSY',
+            });
+        }
         if (String(value ?? '')
             .trim()
             .toLowerCase() === NO_CONTROLLER) {
@@ -609,20 +758,29 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         return false;
     }
     async watchAlive(subscriberId) {
+        const existing = this.watchingAlive.get(subscriberId);
+        if (existing) {
+            return existing;
+        }
         if (this.watchedAlive.has(subscriberId)) {
-            return;
+            return true;
         }
         this.watchedAlive.add(subscriberId);
-        try {
-            await this.subscribeForeignStatesAsync(`${ALIVE_PREFIX}${subscriberId}${ALIVE_SUFFIX}`);
-        }
-        catch (e) {
+        const pending = this.subscribeForeignStatesAsync(`${ALIVE_PREFIX}${subscriberId}${ALIVE_SUFFIX}`)
+            .then(() => true)
+            .catch(e => {
+            this.watchedAlive.delete(subscriberId);
             this.log.debug(`watchAlive ${subscriberId}: ${e.message}`);
-        }
+            return false;
+        })
+            .finally(() => this.watchingAlive.delete(subscriberId));
+        this.watchingAlive.set(subscriberId, pending);
+        return pending;
     }
     // Stop watching an instance once it has neither subscriptions nor GATT connections nor delivers advertisements.
     async maybeUnwatch(clientId) {
-        if (!this.hasSubscriber(clientId) &&
+        if (this.bondingOwner !== clientId &&
+            !this.hasSubscriber(clientId) &&
             !this.gatt.hasOwner(clientId) &&
             !this.radioGatt.hasOwner(clientId) &&
             !this.suppliers.hasConnected(clientId)) {
@@ -677,7 +835,123 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     // firmware hang, often under a new hciX. noble cannot re-open a controller
     // in-process, so if it stays lost the adapter restarts itself — and on
     // start resolves the configured MAC to its current hciX again.
+    canRecoverController() {
+        return !this.stopping && !this.bondingTask && !this.rawResumeDeferred && !this.rawRecoveryRequired;
+    }
+    markRawRecoveryRequired() {
+        this.rawRecoveryRequired = true;
+        this.rawResumeDeferred = undefined;
+        this.cancelRawResume();
+        this.wasPoweredOn = false;
+        if (this.powerLossTimer) {
+            this.clearTimeout(this.powerLossTimer);
+            this.powerLossTimer = undefined;
+        }
+    }
+    cancelRawResume() {
+        if (this.rawResumeTimer) {
+            this.clearTimeout(this.rawResumeTimer);
+            this.rawResumeTimer = undefined;
+        }
+        this.rawResumeAbort?.abort();
+    }
+    scheduleRawResume() {
+        if (!this.rawResumeDeferred ||
+            this.rawResumeTimer ||
+            this.rawResumeTask ||
+            this.stopping ||
+            this.rawRecoveryRequired) {
+            return;
+        }
+        this.rawResumeTimer = this.setTimeout(() => {
+            this.rawResumeTimer = undefined;
+            const deferred = this.rawResumeDeferred;
+            if (!deferred || this.stopping || this.rawRecoveryRequired || this.rawResumeTask) {
+                return;
+            }
+            const abort = new AbortController();
+            this.rawResumeAbort = abort;
+            this.rawResumeTask = Promise.resolve()
+                .then(async () => {
+                try {
+                    await (0, bluez_pair_1.assertBluezControllerIdle)(deferred.hci, undefined, abort.signal, deferred.address);
+                }
+                catch (error) {
+                    if (abort.signal.aborted || this.stopping) {
+                        return;
+                    }
+                    // Our own cleanup was already verified. Any unavailable/uncertain read
+                    // leaves the controller released, and the next read-only poll can recover.
+                    const busy = error?.code === 'BONDING_BUSY';
+                    if (!busy) {
+                        this.log.debug('Local BlueZ controller idle status unavailable; retrying');
+                    }
+                    if (this.rawResumeDeferred === deferred &&
+                        !this.rawRecoveryRequired &&
+                        !deferred.warned &&
+                        Date.now() - deferred.waitingSince >= BONDING_RESUME_WARN_MS) {
+                        deferred.warned = true;
+                        const reason = busy
+                            ? 'external BlueZ discovery or active/unverified connections are still present'
+                            : 'the BlueZ controller idle status cannot be verified';
+                        this.log.warn(`Local Bluetooth scanning and GATT on hci${deferred.hci} remain paused after 5 minutes: ${reason}. Automatic recovery will continue when the controller is idle.`);
+                    }
+                    return;
+                }
+                if (abort.signal.aborted || this.stopping || this.rawRecoveryRequired) {
+                    return;
+                }
+                try {
+                    if (this.rawWorker !== deferred.worker ||
+                        this.currentHci !== deferred.hci ||
+                        !this.useIsolatedController()) {
+                        throw new Error('Selected Bluetooth controller changed during pairing handover');
+                    }
+                    await deferred.worker.open(deferred.hci);
+                    if (abort.signal.aborted || this.stopping || this.rawRecoveryRequired) {
+                        return;
+                    }
+                    await this.restoreRawScan(deferred.worker);
+                    if (!this.stopping && !this.rawRecoveryRequired) {
+                        this.wasPoweredOn = deferred.worker.isPoweredOn();
+                        this.rawResumeDeferred = undefined;
+                        this.log.info('Local Bluetooth controller resumed after external BlueZ activity ended');
+                    }
+                }
+                catch (error) {
+                    if (!this.stopping) {
+                        this.markRawRecoveryRequired();
+                        this.log.error(`Could not resume raw Bluetooth controller after pairing: ${String(error)}`);
+                    }
+                }
+            })
+                .finally(async () => {
+                this.rawResumeAbort = undefined;
+                this.rawResumeTask = undefined;
+                await this.updateConnectionStatus().catch(() => undefined);
+                this.scheduleRawResume();
+            });
+        }, BONDING_RESUME_RETRY_MS);
+    }
+    // Subscriptions may come or go while the worker is opening or its scan IPC is pending.
+    async restoreRawScan(worker) {
+        while (!this.stopping && !this.rawRecoveryRequired) {
+            const wanted = this.needsScan();
+            if (wanted) {
+                await this.ensureScanning();
+            }
+            else {
+                await worker.stop();
+            }
+            if (wanted === this.needsScan()) {
+                return;
+            }
+        }
+    }
     handlePowerState(state) {
+        if (!this.canRecoverController()) {
+            return;
+        }
         if (state === 'poweredOn') {
             this.wasPoweredOn = true;
             if (this.powerLossTimer) {
@@ -700,25 +974,33 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }, POWER_LOSS_RESTART_MS);
     }
     async restartForController(reason) {
-        if (this.stopping) {
+        if (!this.canRecoverController() || this.controllerRestartPending) {
             return;
         }
-        let moved = '';
+        this.controllerRestartPending = true;
         try {
-            const hci = await resolveHciId(this, this.config.hciDevice);
-            if (hci >= 0 && hci !== this.currentHci) {
-                moved = ` (${String(this.config.hciDevice)} is now hci${hci})`;
+            let moved = '';
+            try {
+                const hci = await resolveHciId(this, this.config.hciDevice);
+                if (hci >= 0 && hci !== this.currentHci) {
+                    moved = ` (${String(this.config.hciDevice)} is now hci${hci})`;
+                }
+            }
+            catch {
+                // only for the message
+            }
+            // The async controller lookup can finish after a maintenance
+            // operation has claimed or quarantined the raw controller.
+            if (!this.canRecoverController()) {
+                return;
+            }
+            this.log.error(`Bluetooth ${reason}${moved} — restarting the adapter to open it again`);
+            if (typeof this.terminate === 'function') {
+                this.terminate(`Bluetooth ${reason}`, adapter_core_1.EXIT_CODES.START_IMMEDIATELY_AFTER_STOP);
             }
         }
-        catch {
-            // only for the message
-        }
-        if (this.stopping) {
-            return;
-        }
-        this.log.error(`Bluetooth ${reason}${moved} — restarting the adapter to open it again`);
-        if (typeof this.terminate === 'function') {
-            this.terminate(`Bluetooth ${reason}`, adapter_core_1.EXIT_CODES.START_IMMEDIATELY_AFTER_STOP);
+        finally {
+            this.controllerRestartPending = false;
         }
     }
     // Watchdog: the controller can refuse "scan enable" while noble believes it
@@ -726,8 +1008,11 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     // scan; if that does not help either (and devices were seen before, so the
     // air is not simply empty), restart the adapter.
     checkScanAlive() {
+        if (!this.canRecoverController()) {
+            return;
+        }
         const silent = this.scanner?.silentMs() ?? 0;
-        if (silent < SCAN_SILENCE_MS || this.stopping) {
+        if (silent < SCAN_SILENCE_MS) {
             return;
         }
         if (this.scanRestartedAt && this.sawAdvertisement) {
@@ -746,6 +1031,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         void this.scanner?.restart().catch(e => this.log.debug(`Scan restart failed: ${e.message}`));
     }
     handleAdvertisement(adv, peripheral) {
+        if (this.rawRecoveryRequired || this.rawResumeDeferred) {
+            return;
+        }
         this.scanSilenceWarned = false;
         this.sawAdvertisement = true;
         this.scanRestartedAt = 0;
@@ -846,6 +1134,25 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         return true;
     }
     deliver(sub, adv, ts, radio, receivers) {
+        if (this.useIsolatedController() && radio === radios_1.LOCAL_RADIO && adv.connectable !== false) {
+            const key = `${sub.subscriberId}::${adv.address}`;
+            const previous = this.bondingEvidence.get(key);
+            this.bondingEvidence.delete(key);
+            const oldName = previous?.hci === this.currentHci &&
+                previous.nameTs !== undefined &&
+                ts - previous.nameTs <= PERIPHERAL_FRESH_MS
+                ? previous
+                : undefined;
+            this.bondingEvidence.set(key, {
+                ts,
+                name: adv.localName || oldName?.name,
+                nameTs: adv.localName ? ts : oldName?.nameTs,
+                hci: this.currentHci,
+            });
+            while (this.bondingEvidence.size > 1024) {
+                this.bondingEvidence.delete(this.bondingEvidence.keys().next().value);
+            }
+        }
         const packet = {
             subscriptionId: sub.subscriptionId,
             address: adv.address,
@@ -906,7 +1213,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             case 'getStatus':
                 if (obj.callback) {
                     this.sendTo(obj.from, obj.command, {
-                        features: FEATURES,
+                        features: process.platform === 'linux' && !this.noController()
+                            ? [...FEATURES, 'gattBondingStatus', ...(this.canBond() ? ['gattBonding'] : [])]
+                            : FEATURES,
                         controller: this.noController() ? null : this.controllerInfo(),
                         radios: this.radios.info().map(r => ({
                             ...r,
@@ -927,27 +1236,254 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                     }, obj.callback);
                 }
                 break;
+            case 'gattBondingStatus':
+                if (obj.callback) {
+                    const address = obj.message?.address;
+                    // Do not probe a raw HCI socket simply to report BlueZ status.
+                    const configured = String(this.config.hciDevice ?? '0');
+                    const hci = this.noble ? this.currentHci : /^\d+$/.test(configured) ? Number(configured) : -1;
+                    const result = process.platform === 'linux' && !this.noController()
+                        ? await (0, bonding_status_1.bondingStatus)(hci, address)
+                        : { error: 'Local BlueZ controller unavailable', code: 'BONDING_UNAVAILABLE' };
+                    this.sendTo(obj.from, obj.command, result, obj.callback);
+                }
+                break;
+            case 'gattBond':
+                if (obj.callback) {
+                    const result = await this.handleBondRequest(obj);
+                    this.sendTo(obj.from, obj.command, result, obj.callback);
+                }
+                break;
             case 'scan':
                 await this.handleDiagnosticScan(obj);
                 break;
             case 'listHciAdapters': {
-                let adapters = await listHciAdapters(this);
-                if (!adapters.length) {
-                    adapters = [
-                        { value: 0, label: 'hci0' },
-                        { value: 1, label: 'hci1' },
-                    ];
+                if (this.bondingTask || this.rawResumeDeferred || this.rawRecoveryRequired) {
+                    if (obj.callback) {
+                        this.sendTo(obj.from, obj.command, [], obj.callback);
+                    }
+                    break;
                 }
-                // controllers other instances announced (js-controller 8) stay visible, but are marked
-                const users = await (0, used_resources_1.bluetoothControllerUsers)(this);
-                adapters = adapters.map(a => ({ ...a, label: `${a.label}${(0, used_resources_1.usedBySuffix)(users, a.label)}` }));
-                // a label of the translation files, so jsonConfig translates it
-                adapters.push({ value: NO_CONTROLLER, label: 'None - only remote radios (apps)' });
-                if (obj.callback) {
-                    this.sendTo(obj.from, obj.command, adapters, obj.callback);
+                this.controllerProbePending++;
+                try {
+                    let adapters = await listHciAdapters(this);
+                    if (!adapters.length) {
+                        adapters = [
+                            { value: 0, label: 'hci0' },
+                            { value: 1, label: 'hci1' },
+                        ];
+                    }
+                    // controllers other instances announced (js-controller 8) stay visible, but are marked
+                    const users = await (0, used_resources_1.bluetoothControllerUsers)(this);
+                    adapters = adapters.map(a => ({ ...a, label: `${a.label}${(0, used_resources_1.usedBySuffix)(users, a.label)}` }));
+                    // a label of the translation files, so jsonConfig translates it
+                    adapters.push({ value: NO_CONTROLLER, label: 'None - only remote radios (apps)' });
+                    if (obj.callback) {
+                        this.sendTo(obj.from, obj.command, adapters, obj.callback);
+                    }
+                }
+                finally {
+                    this.controllerProbePending--;
                 }
                 break;
             }
+        }
+    }
+    async handleBondRequest(obj) {
+        const unavailable = { error: 'Local BlueZ pairing unavailable', code: 'BONDING_UNAVAILABLE' };
+        const busy = { error: 'Local Bluetooth controller has active or pending work', code: 'BONDING_BUSY' };
+        if (!this.canBond() || this.stopping) {
+            return unavailable;
+        }
+        if (this.rawResumeDeferred) {
+            return busy;
+        }
+        const payload = (obj.message || {});
+        if (payload.confirm !== true || typeof payload.address !== 'string' || !MAC_RE.test(payload.address)) {
+            return {
+                error: 'Exact Bluetooth address and explicit confirmation required',
+                code: 'BONDING_NOT_AUTHORIZED',
+            };
+        }
+        const address = payload.address.toLowerCase();
+        const owner = this.subscriberIdFrom(obj.from);
+        if (!/^[a-z0-9._-]+\.\d+$/i.test(owner)) {
+            return { error: 'Invalid requesting adapter', code: 'BONDING_NOT_AUTHORIZED' };
+        }
+        const evidence = this.bondingEvidence.get(`${owner}::${address}`);
+        if (!evidence ||
+            evidence.hci !== this.currentHci ||
+            Date.now() - evidence.ts > PERIPHERAL_FRESH_MS ||
+            (payload.name !== undefined &&
+                (typeof payload.name !== 'string' ||
+                    !payload.name ||
+                    payload.name !== evidence.name ||
+                    !evidence.nameTs ||
+                    Date.now() - evidence.nameTs > PERIPHERAL_FRESH_MS))) {
+            return {
+                error: 'No recent matching local advertisement delivered to the requesting adapter',
+                code: 'BONDING_NOT_AUTHORIZED',
+            };
+        }
+        const existing = await (0, bonding_status_1.bondingStatus)(this.currentHci, address);
+        if ('ok' in existing && existing.paired && existing.bonded) {
+            return { ...existing, newlyBonded: false };
+        }
+        if ('ok' in existing && (existing.paired || existing.bonded)) {
+            return {
+                error: 'Existing partial Bluetooth pairing must be handled manually',
+                code: 'BONDING_UNAVAILABLE',
+            };
+        }
+        const latestEvidence = this.bondingEvidence.get(`${owner}::${address}`);
+        if (!latestEvidence ||
+            latestEvidence.hci !== this.currentHci ||
+            Date.now() - latestEvidence.ts > PERIPHERAL_FRESH_MS ||
+            (payload.name !== undefined &&
+                (latestEvidence.name !== payload.name ||
+                    !latestEvidence.nameTs ||
+                    Date.now() - latestEvidence.nameTs > PERIPHERAL_FRESH_MS))) {
+            return { error: 'Bluetooth pairing authorization is no longer current', code: 'BONDING_NOT_AUTHORIZED' };
+        }
+        if (this.bondingTask ||
+            this.rawResumeDeferred ||
+            this.controllerRestartPending ||
+            this.controllerProbePending > 0 ||
+            this.poweringOn ||
+            !this.rawWorker ||
+            this.diagLocal ||
+            this.gatt.size ||
+            this.radioGatt.hasWorkFor(address) ||
+            this.stopping) {
+            return busy;
+        }
+        // Claim the handover synchronously, before any work can be queued.
+        const abort = new AbortController();
+        this.bondingAbort = abort;
+        this.bondingAddress = address;
+        this.bondingOwner = owner;
+        this.bondingEvidence.delete(`${owner}::${address}`);
+        const worker = this.rawWorker;
+        const hci = this.currentHci;
+        let controllerAddress;
+        let released = false;
+        let deferred = false;
+        let resumeFailed = false;
+        const perform = async () => {
+            try {
+                if (!(await this.watchAlive(owner))) {
+                    throw Object.assign(new Error('Cannot monitor requesting adapter lifetime'), {
+                        code: 'BONDING_NOT_AUTHORIZED',
+                    });
+                }
+                const alive = await this.getForeignStateAsync(`${ALIVE_PREFIX}${owner}${ALIVE_SUFFIX}`);
+                if (alive?.val !== true || abort.signal.aborted) {
+                    throw Object.assign(new Error('Requesting adapter is not running'), { code: 'BONDING_CANCELLED' });
+                }
+                const configuredAddress = String(this.config.hciDevice ?? '').trim();
+                controllerAddress = await (0, bluez_pair_1.assertBluezControllerIdle)(hci, undefined, abort.signal, MAC_RE.test(configuredAddress) ? configuredAddress : undefined);
+                if (abort.signal.aborted) {
+                    throw Object.assign(new Error('Bluetooth bonding cancelled'), { code: 'BONDING_CANCELLED' });
+                }
+                await worker.prepareBonding();
+                released = true;
+                if (this.powerLossTimer) {
+                    this.clearTimeout(this.powerLossTimer);
+                    this.powerLossTimer = undefined;
+                }
+                this.wasPoweredOn = false;
+                const result = await (0, bluez_pair_1.pairLocalBluez)(hci, address, {
+                    controllerAddress,
+                    name: typeof payload.name === 'string' ? payload.name : latestEvidence.name,
+                    allowTemporaryPairable: payload.allowTemporaryPairable === true,
+                    signal: abort.signal,
+                    diagnostic: event => {
+                        const message = `[BLE bonding] ${JSON.stringify(event)}`;
+                        if (event.state === 'failed') {
+                            this.log.warn(message);
+                        }
+                        else {
+                            this.log.debug(message);
+                        }
+                    },
+                });
+                deferred = result.resumeDeferred === true;
+                if (!result.paired || !result.bonded) {
+                    return { error: 'Persistent Bluetooth bond not verified', code: 'BONDING_UNAVAILABLE' };
+                }
+                return { ok: true, paired: true, bonded: true, newlyBonded: result.newlyBonded };
+            }
+            catch (e) {
+                const code = e?.code ?? 'BONDING_UNAVAILABLE';
+                deferred = e?.resumeDeferred === true;
+                if (code === 'BONDING_RECOVERY_REQUIRED') {
+                    this.markRawRecoveryRequired();
+                    this.log.error('Bluetooth pairing cleanup could not be verified; local controller will not reopen until manually checked');
+                }
+                return { error: e instanceof Error ? e.message : String(e), code };
+            }
+            finally {
+                if (released && !this.stopping && !this.rawRecoveryRequired) {
+                    try {
+                        if (!deferred) {
+                            // Re-check the exact controller immediately before opening the worker again.
+                            try {
+                                await (0, bluez_pair_1.assertBluezControllerIdle)(hci, undefined, undefined, controllerAddress);
+                            }
+                            catch {
+                                // Our teardown is verified, but a fresh idle observation is not
+                                // available yet. Keep the controller released until it is safe.
+                                deferred = true;
+                            }
+                        }
+                        if (!this.stopping && !this.rawRecoveryRequired) {
+                            if (deferred) {
+                                this.rawResumeDeferred = {
+                                    worker,
+                                    hci,
+                                    address: controllerAddress,
+                                    waitingSince: Date.now(),
+                                    warned: false,
+                                };
+                                this.log.info('Local Bluetooth controller waiting for external BlueZ activity to end');
+                            }
+                            else {
+                                await worker.open(hci);
+                                await this.restoreRawScan(worker);
+                                this.wasPoweredOn = worker.isPoweredOn();
+                            }
+                        }
+                    }
+                    catch (e) {
+                        if (!this.stopping) {
+                            this.markRawRecoveryRequired();
+                            resumeFailed = true;
+                            this.log.error(`Could not resume raw Bluetooth controller after pairing: ${String(e)}`);
+                        }
+                    }
+                }
+            }
+        };
+        // Defer start to set the guard before prepareBonding runs.
+        this.bondingTask = Promise.resolve().then(perform);
+        try {
+            const result = await this.bondingTask;
+            if (resumeFailed) {
+                return {
+                    error: 'Could not resume raw Bluetooth controller after pairing',
+                    code: 'BONDING_RECOVERY_REQUIRED',
+                };
+            }
+            return result;
+        }
+        finally {
+            this.bondingTask = undefined;
+            this.bondingAbort = undefined;
+            this.bondingAddress = undefined;
+            this.bondingOwner = undefined;
+            this.scheduleRawResume();
+            await this.maybeUnwatch(owner);
+            await this.updateConnectionStatus().catch(() => undefined);
         }
     }
     // ---- remote radios ----------------------------------------------------
@@ -1341,6 +1877,11 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         // A connection through a radio, or one of the own controller.
         const via = this.radioGatt.owns(msg.connectionId) ? this.radioGatt : this.gatt;
         try {
+            if (obj.command !== 'gattConnect' && via === this.gatt && this.rawResumeDeferred) {
+                throw Object.assign(new Error('Local Bluetooth controller waiting for external BlueZ activity'), {
+                    code: 'BONDING_BUSY',
+                });
+            }
             let result = { ok: true };
             switch (obj.command) {
                 case 'gattConnect': {
@@ -1395,7 +1936,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             const message = e.message || String(e);
             // Offline devices are normal for clients — they decide what to log.
             this.log.debug(`${obj.command} from ${owner} failed: ${message}`);
-            reply({ error: message });
+            const code = e?.code;
+            reply(code ? { error: message, code } : { error: message });
         }
     }
     // gattConnect: through the own controller or a radio (see pickRadio).
@@ -1406,12 +1948,18 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         const discoverMs = Math.min(parseInt(String(payload?.discoverTimeoutMs), 10) || 15000, 60000);
         const radioId = await this.pickRadio(address, payload?.radio, discoverMs, !!payload?.writeAndSubscribe);
         if (radioId === radios_1.LOCAL_RADIO) {
+            if (this.bondingTask || this.rawResumeDeferred) {
+                throw Object.assign(new Error('Local Bluetooth bonding in progress'), { code: 'BONDING_BUSY' });
+            }
             const remote = this.radioGatt.ownerOf(address);
             if (remote) {
                 throw new Error(`${address} is already connected by ${remote.owner} through radio ${remote.radio}`);
             }
             await this.openController();
             return { ...(await this.gatt.connect(owner, payload)), radio: radios_1.LOCAL_RADIO };
+        }
+        if (this.bondingAddress === address) {
+            throw Object.assign(new Error('Bluetooth bonding in progress for this address'), { code: 'BONDING_BUSY' });
         }
         const local = this.gatt.list().find(c => c.address === address);
         if (local) {
@@ -1474,8 +2022,17 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         });
         try {
             // Without a controller of its own the remote radios are the only source.
-            const hci = this.noController() ? -1 : await this.resolveController();
-            if (hci >= 0 && setup.isCurrent()) {
+            if (this.bondingTask) {
+                await this.bondingTask;
+            }
+            if (!setup.isCurrent()) {
+                throw new Error('Unsubscribed or replaced while subscribing');
+            }
+            const hci = this.noController() || this.rawResumeDeferred ? -1 : await this.resolveController();
+            if (this.bondingTask) {
+                await this.bondingTask;
+            }
+            if (hci >= 0 && setup.isCurrent() && !this.rawResumeDeferred) {
                 await this.ensureNoble(hci);
                 await this.ensureScanning();
             }
@@ -1504,24 +2061,36 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     async handleUnsubscribe(obj) {
         const subscriberId = this.subscriberIdFrom(obj.from);
         const msg = obj.message || {};
+        let failed = false;
+        const cleanup = async (label, operation) => {
+            try {
+                await operation();
+            }
+            catch (e) {
+                failed = true;
+                this.log.warn(`Could not finish ${label} for ${subscriberId}: ${String(e)}`);
+            }
+        };
         if (msg.subscriptionId) {
             const key = `${subscriberId}::${msg.subscriptionId}`;
             this.subscriptions.delete(key);
-            await this.maybeUnwatch(subscriberId);
-            await this.updateInfoStates();
-            await this.maybeStopScanning();
+            await cleanup('subscriber watch cleanup', () => this.maybeUnwatch(subscriberId));
+            await cleanup('subscription state cleanup', () => this.updateInfoStates());
+            await cleanup('scan cleanup', () => this.maybeStopScanning());
             this.log.info(`Unsubscribed ${key}`);
         }
         else {
             // "Everything of mine" — the client is shutting down, so its GATT
-            // connections go too.
-            await this.removeSubscriptionsFor(subscriberId);
-            const closed = (await this.gatt.dropOwner(subscriberId)) + (await this.radioGatt.dropOwner(subscriberId));
-            await this.maybeUnwatch(subscriberId);
-            this.log.info(`Unsubscribed all of ${subscriberId}${closed ? ` and closed ${closed} GATT connection(s)` : ''}`);
+            // connections go too. A failing local worker must not block removal
+            // of remote connections or the subscriber's alive state watcher.
+            await cleanup('subscription cleanup', () => this.removeSubscriptionsFor(subscriberId));
+            const result = await this.dropGattOwner(subscriberId);
+            failed ||= result.failed;
+            await cleanup('subscriber watch cleanup', () => this.maybeUnwatch(subscriberId));
+            this.log.info(`Unsubscribed all of ${subscriberId}${result.closed ? ` and closed ${result.closed} GATT connection(s)` : ''}`);
         }
         if (obj.callback) {
-            this.sendTo(obj.from, obj.command, { ok: true }, obj.callback);
+            this.sendTo(obj.from, obj.command, failed ? { error: 'Could not complete all Bluetooth unsubscribe cleanup' } : { ok: true }, obj.callback);
         }
     }
     async handleDiagnosticScan(obj) {
@@ -1535,6 +2104,14 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             parseInt(this.config.scanDurationMs, 10) ||
             8000;
         const prefixes = parsePrefixes(typeof msg.namePrefixes === 'string' ? msg.namePrefixes : undefined);
+        const controller = msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice;
+        const local = String(controller ?? '')
+            .trim()
+            .toLowerCase() !== NO_CONTROLLER;
+        if (local && (this.bondingTask || this.rawResumeDeferred)) {
+            reply({ error: 'Local Bluetooth bonding in progress', code: 'BONDING_BUSY' });
+            return;
+        }
         if (this.diag) {
             reply({ error: 'A diagnostic scan is already running' });
             return;
@@ -1543,11 +2120,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         // arriving meanwhile is rejected instead of running in parallel.
         const diag = new Map();
         this.diag = diag;
+        this.diagLocal = local;
         try {
-            const controller = msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice;
-            if (String(controller ?? '')
-                .trim()
-                .toLowerCase() === NO_CONTROLLER) {
+            if (!local) {
                 // Only what the remote radios deliver meanwhile.
                 this.log.info(`Diagnostic scan of ${this.radios.size} remote radio(s) for ${ms} ms...`);
             }
@@ -1561,6 +2136,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 .filter(d => matchesPrefix(d.localName, prefixes))
                 .sort((a, b) => b.rssi - a.rssi);
             this.diag = null;
+            this.diagLocal = false;
             // Stops only if no subscriber needs the scan — also covers the
             // last subscriber leaving while the diagnostic scan was running.
             await this.maybeStopScanning();
@@ -1569,6 +2145,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }
         catch (e) {
             this.diag = null;
+            this.diagLocal = false;
             await this.maybeStopScanning().catch(() => undefined);
             reply({ error: e.message });
         }

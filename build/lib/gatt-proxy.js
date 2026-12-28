@@ -68,6 +68,7 @@ class GattProxy {
     releaseTimer;
     constructor(host, timing = {}) {
         this.host = host;
+        this.counter = host.connectionIdOffset ?? 0;
         this.timing = { ...DEFAULT_SCAN_PAUSE, ...timing };
     }
     /** True while the proxy keeps the scan paused. */
@@ -107,6 +108,11 @@ class GattProxy {
             throw new Error(`A connect to ${address} is already in progress`);
         }
         this.connecting.add(address);
+        // A later default request must never inherit an expired explicit intent,
+        // even while this new request is still waiting for discovery.
+        if (mtu === undefined) {
+            this.host.clearRequestedMtu?.(address);
+        }
         try {
             for (const c of [...this.connections.values()]) {
                 if (c.address !== address) {
@@ -156,13 +162,24 @@ class GattProxy {
             // later, and noble adopted it. Use that link — connecting again
             // would only fail with "Peripheral already connected". Its MTU
             // was negotiated already and cannot change.
+            this.host.clearRequestedMtu?.(address);
             this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
         }
         else {
             this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
-            await this.withTimeout(
-            // noble requests the MTU right after the link is up (default 256)
-            Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
+            const settleMtu = this.host.rememberRequestedMtu?.(address, mtu, connectMs);
+            try {
+                await this.withTimeout(
+                // noble requests the MTU right after the link is up (default 256)
+                Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
+                settleMtu?.(true);
+            }
+            catch (e) {
+                // A failed native connect can still yield a late successful
+                // completion. Keep its explicit intent briefly, scoped to this address.
+                settleMtu?.(false);
+                throw e;
+            }
         }
         let discovered;
         try {
@@ -483,32 +500,61 @@ class GattProxy {
         const range = handleRange(gatt, ch);
         return new Promise((resolve, reject) => {
             let settled = false;
-            const onAttError = (_address, info) => {
-                const ours = !range ||
-                    (info.handle >= range.start && info.handle <= range.end) ||
-                    // an execute write may name no handle
-                    info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
-                if (!ours || settled) {
-                    return;
+            let pendingSecurity;
+            const ours = (info) => !range ||
+                (info.handle >= range.start && info.handle <= range.end) ||
+                // an execute write may name no handle
+                info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
+            const cleanup = (registered) => {
+                for (const [event, listener] of Object.entries(registered)) {
+                    gatt.removeListener(event, listener);
                 }
-                settled = true;
-                gatt.removeListener('attError', onAttError);
-                reject(new Error(`${(0, noble_hci_patch_1.attErrorText)(info.code)} on ${key}`));
             };
-            gatt.on('attError', onAttError);
-            fn().then(value => {
+            const listeners = {
+                attError: (_address, info) => {
+                    if (!ours(info) || settled) {
+                        return;
+                    }
+                    settled = true;
+                    cleanup(listeners);
+                    reject(new Error(`${(0, noble_hci_patch_1.attErrorText)(info.code)} on ${key}`));
+                },
+                attSecurityRequired: (_address, info) => {
+                    if (!settled && ours(info)) {
+                        pendingSecurity = info;
+                    }
+                },
+                attSecurityResolved: (_address, info) => {
+                    if (pendingSecurity === info) {
+                        pendingSecurity = undefined;
+                    }
+                },
+            };
+            for (const [event, listener] of Object.entries(listeners)) {
+                gatt.on(event, listener);
+            }
+            const onFailure = (e) => {
                 if (!settled) {
                     settled = true;
-                    gatt.removeListener('attError', onAttError);
-                    resolve(value);
+                    cleanup(listeners);
+                    const cause = e instanceof Error ? e : new Error(String(e));
+                    reject(pendingSecurity
+                        ? new Error(`${(0, noble_hci_patch_1.attErrorText)(pendingSecurity.code)} on ${key}`, { cause })
+                        : cause);
                 }
-            }, (e) => {
-                if (!settled) {
-                    settled = true;
-                    gatt.removeListener('attError', onAttError);
-                    reject(e instanceof Error ? e : new Error(String(e)));
-                }
-            });
+            };
+            try {
+                fn().then(value => {
+                    if (!settled) {
+                        settled = true;
+                        cleanup(listeners);
+                        resolve(value);
+                    }
+                }, onFailure);
+            }
+            catch (e) {
+                onFailure(e);
+            }
         });
     }
     op(owner, p, fn) {

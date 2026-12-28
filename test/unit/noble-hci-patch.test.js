@@ -2,8 +2,15 @@
 // link to the device) is simulated: requests are recorded, responses injected.
 const { EventEmitter } = require('node:events');
 const { expect } = require('chai');
-const Gatt = require('@stoprocent/noble/lib/hci-socket/gatt.js');
-const { applyNobleHciPatch, attErrorText, ATT_DEFAULT_MTU } = require('../../build/lib/noble-hci-patch');
+// The in-process adapter fixtures can patch the main cached Noble prototype
+// before this suite runs. Load a fresh class, as the real raw child process does.
+const gattPath = require.resolve('@stoprocent/noble/lib/hci-socket/gatt.js');
+const originalGatt = require.cache[gattPath];
+delete require.cache[gattPath];
+const Gatt = require(gattPath);
+if (originalGatt) require.cache[gattPath] = originalGatt;
+else delete require.cache[gattPath];
+const { applyNobleHciPatch, attErrorText, ATT_DEFAULT_MTU, RecentMtuRequests } = require('../../build/lib/noble-hci-patch');
 
 const ATT_CID = 4;
 
@@ -21,9 +28,9 @@ class FakeAclStream extends EventEmitter {
     }
 }
 
-function makeGatt(desiredMtu) {
+function makeGatt(desiredMtu, address = 'aa:bb:cc:dd:ee:ff') {
     const acl = new FakeAclStream();
-    const gatt = new Gatt('aa:bb:cc:dd:ee:ff', acl, desiredMtu);
+    const gatt = new Gatt(address, acl, desiredMtu);
     // one characteristic: declaration 0x000f, value 0x0010, CCCD 0x0011
     gatt._services = { fff0: {} };
     gatt._characteristics = { fff0: { fff1: { startHandle: 0x0f, valueHandle: 0x10, endHandle: 0x11, properties: 0x1a } } };
@@ -34,9 +41,18 @@ function makeGatt(desiredMtu) {
 }
 
 describe('noble HCI patch', () => {
+    const ADDRESS = 'aa:bb:cc:dd:ee:ff';
+    let recent;
+    let now;
+    let restored;
+    beforeEach(() => {
+        now = 0;
+        restored = [];
+        recent = new RecentMtuRequests(() => now);
+    });
     before(() => {
         // Before any Gatt is created: the constructor binds onAclStreamData.
-        expect(applyNobleHciPatch(Gatt.prototype)).to.equal(true);
+        expect(applyNobleHciPatch(Gatt.prototype, address => recent.take(address), mtu => restored.push(mtu))).to.equal(true);
     });
 
     it('is idempotent and refuses unknown prototypes', () => {
@@ -54,6 +70,83 @@ describe('noble HCI patch', () => {
         respond('030502'); // device: 517
         expect(gatt._mtu).to.equal(256);
         expect(mtus).to.deep.equal([256]);
+    });
+
+    describe('explicit MTU on late native completion', () => {
+        it('preserves a normal 333 exchange and corrects a subsequent default/late exchange for that same address', () => {
+            const settle = recent.begin(ADDRESS, 333, 15000);
+            const first = makeGatt(333);
+            first.gatt.exchangeMtu();
+            expect(first.acl.sent).to.deep.equal(['024d01']);
+            first.respond('034d01');
+            expect(first.gatt._mtu).to.equal(333);
+            expect(restored).to.deep.equal([]);
+            settle(false); // native operation reported failure despite the successful HCI event
+            now = 500;
+            const late = makeGatt(undefined);
+            late.gatt.exchangeMtu();
+            expect(late.acl.sent).to.deep.equal(['024d01']); // retained explicit MTU, not Noble's default
+            late.respond('034d01');
+            expect(late.gatt._mtu).to.equal(333);
+            expect(restored).to.deep.equal([333]);
+            const unrelatedLaterLink = makeGatt(undefined);
+            unrelatedLaterLink.gatt.exchangeMtu();
+            expect(unrelatedLaterLink.acl.sent).to.deep.equal(['020001']); // one-shot
+        });
+
+        it('retains the peer cap of 256 even when a late MTU request is 333', () => {
+            recent.begin(ADDRESS, 333, 15000)(false);
+            const { gatt, acl, respond } = makeGatt(undefined);
+            gatt.exchangeMtu();
+            expect(acl.sent).to.deep.equal(['024d01']);
+            respond('030001');
+            expect(gatt._mtu).to.equal(256);
+        });
+
+        it('does not alter another address or an explicit non-default request', () => {
+            recent.begin(ADDRESS, 333, 15000)(false);
+            const unrelated = makeGatt(undefined, '11:22:33:44:55:66');
+            unrelated.gatt.exchangeMtu();
+            expect(unrelated.acl.sent).to.deep.equal(['020001']);
+            const distinct = makeGatt(247);
+            distinct.gatt.exchangeMtu();
+            expect(distinct.acl.sent).to.deep.equal(['02f700']);
+            const matching = makeGatt(undefined);
+            matching.gatt.exchangeMtu();
+            expect(matching.acl.sent).to.deep.equal(['024d01']);
+        });
+
+        it('expires failed and successfully resolved requests; a new omitted MTU clears old intent', () => {
+            recent.begin(ADDRESS, 333, 15000)(false);
+            now = 5001;
+            const expired = makeGatt(undefined);
+            expired.gatt.exchangeMtu();
+            expect(expired.acl.sent).to.deep.equal(['020001']);
+            recent.begin(ADDRESS, 333, 15000)(true);
+            const successful = makeGatt(undefined);
+            successful.gatt.exchangeMtu();
+            expect(successful.acl.sent).to.deep.equal(['020001']);
+            recent.begin(ADDRESS, 333, 15000)(false);
+            recent.clear(ADDRESS);
+            const omitted = makeGatt(undefined);
+            omitted.gatt.exchangeMtu();
+            expect(omitted.acl.sent).to.deep.equal(['020001']);
+        });
+
+        it('bounds intents, isolates instances, and an older completion cannot clear a new intent', () => {
+            const first = recent.begin(ADDRESS, 333, 15000);
+            const second = recent.begin(ADDRESS, 400, 15000);
+            first(true);
+            expect(new RecentMtuRequests(() => now).take(ADDRESS)).to.equal(undefined);
+            expect(recent.take(ADDRESS)).to.equal(400);
+            second(false);
+            expect(recent.take(ADDRESS)).to.equal(undefined);
+            for (let i = 0; i < 65; i++) {
+                recent.begin(`11:22:33:44:55:${i.toString(16).padStart(2, '0')}`, 333, 15000);
+            }
+            expect(recent.take('11:22:33:44:55:00')).to.equal(undefined);
+            expect(recent.take('11:22:33:44:55:40')).to.equal(333);
+        });
     });
 
     it('uses the device MTU when it is smaller', () => {
@@ -138,6 +231,30 @@ describe('noble HCI patch', () => {
         expect(written).to.equal(true);
         expect(attErrors).to.have.length(0);
     });
+
+    for (const code of [0x05, 0x08, 0x0f]) {
+        it(`reports security error 0x${code.toString(16)} without interrupting noble's encryption retry`, () => {
+            const { gatt, acl, attErrors, respond } = makeGatt(256);
+            const required = [];
+            const resolved = [];
+            gatt.on('attSecurityRequired', (_address, info) => required.push(info));
+            gatt.on('attSecurityResolved', (_address, info) => resolved.push(info));
+            gatt.write('fff0', 'fff1', Buffer.from('01', 'hex'), false);
+            respond(`01121000${code.toString(16).padStart(2, '0')}`);
+            expect(acl.encryptCalls).to.equal(1);
+            expect(attErrors).to.have.length(0);
+            expect(required).to.deep.equal([{ requestOpcode: 0x12, handle: 0x10, code }]);
+            expect(gatt._currentCommand).to.not.equal(null);
+            acl.emit('encrypt', true);
+            expect(acl.sent).to.deep.equal(['12100001', '12100001']);
+            acl.emit('encrypt', true);
+            expect(acl.sent).to.have.length(2);
+            respond('13'); // successful write retry
+            expect(resolved[0]).to.equal(required[0]);
+            expect(attErrors).to.have.length(0);
+            expect(gatt._currentCommand).to.equal(null);
+        });
+    }
 
     it('leaves security errors to noble (it encrypts the link and repeats the request)', () => {
         const { gatt, acl, attErrors, respond } = makeGatt(256);

@@ -148,6 +148,7 @@
       "config": "json"
     },
     "compact": true,
+    "stopTimeout": 40000,
     "messagebox": true,
     "declareUsedResources": true,
     "tier": 3,
@@ -172,7 +173,8 @@
   },
   "native": {
     "hciDevice": "",
-    "scanDurationMs": 8000
+    "scanDurationMs": 8000,
+    "enableBonding": false
   },
   "objects": [],
   "instanceObjects": [
