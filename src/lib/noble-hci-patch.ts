@@ -115,6 +115,8 @@ export interface HciGattEvents {
     ): unknown;
     /** ATT MTU of the link. */
     _mtu?: number;
+    /** ATT MTU noble asks the device for. */
+    _desired_mtu?: number;
 }
 
 /** An error response of the device to one of our requests. */

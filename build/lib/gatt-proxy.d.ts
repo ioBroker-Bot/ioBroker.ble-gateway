@@ -52,6 +52,9 @@ export declare class GattProxy {
     hasOwner(owner: string): boolean;
     list(): GattConnectionInfo[];
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
+    private openLink;
+    /** Service discovery of an open link; closes the link if it fails. */
+    private discover;
     private doConnect;
     subscribe(owner: string, p: GattSubscribePayload): Promise<void>;
     unsubscribe(owner: string, p: GattCharPayload): Promise<void>;

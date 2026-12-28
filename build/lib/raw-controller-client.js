@@ -19,6 +19,7 @@ class RawControllerClient {
     connectionIdOffset = 0;
     powerState = 'unknown';
     scanning = false;
+    scanRefused;
     holding = false;
     connections = [];
     onAdvertisement;
@@ -175,6 +176,9 @@ class RawControllerClient {
     }
     silentMs() {
         return this.scanning ? Date.now() - this.lastAdvertisement : 0;
+    }
+    refusedStatus() {
+        return this.scanRefused;
     }
     waitPoweredOn() {
         return this.call('waitPoweredOn', [], 17000);
@@ -341,6 +345,7 @@ class RawControllerClient {
                 }
                 this.powerState = message.powerState;
                 this.scanning = message.scanning;
+                this.scanRefused = message.scanRefused;
                 this.holding = message.holding;
                 this.connections = message.connections;
                 for (const connection of this.connections) {
@@ -376,6 +381,7 @@ class RawControllerClient {
         this.connections = [];
         this.powerState = 'unknown';
         this.scanning = this.holding = false;
+        this.scanRefused = undefined;
         this.host.state(true, true);
     }
 }

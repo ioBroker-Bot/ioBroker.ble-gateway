@@ -13,6 +13,7 @@ export interface LocalScanner {
     isPoweredOn(): boolean;
     isScanning(): boolean;
     silentMs(): number;
+    refusedStatus(): number | undefined;
     waitPoweredOn(timeoutMs?: number): Promise<void>;
     start(handler: AdvertisementHandler): Promise<void>;
     stop(): Promise<void>;
@@ -42,6 +43,7 @@ export class RawControllerClient implements LocalGatt, LocalScanner {
     private connectionIdOffset = 0;
     private powerState = 'unknown';
     private scanning = false;
+    private scanRefused?: number;
     private holding = false;
     private connections: GattConnectionInfo[] = [];
     private onAdvertisement?: AdvertisementHandler;
@@ -199,6 +201,9 @@ export class RawControllerClient implements LocalGatt, LocalScanner {
     }
     public silentMs(): number {
         return this.scanning ? Date.now() - this.lastAdvertisement : 0;
+    }
+    public refusedStatus(): number | undefined {
+        return this.scanRefused;
     }
     public waitPoweredOn(): Promise<void> {
         return this.call('waitPoweredOn', [], 17000);
@@ -367,6 +372,7 @@ export class RawControllerClient implements LocalGatt, LocalScanner {
                 }
                 this.powerState = message.powerState;
                 this.scanning = message.scanning;
+                this.scanRefused = message.scanRefused;
                 this.holding = message.holding;
                 this.connections = message.connections;
                 for (const connection of this.connections) {
@@ -402,6 +408,7 @@ export class RawControllerClient implements LocalGatt, LocalScanner {
         this.connections = [];
         this.powerState = 'unknown';
         this.scanning = this.holding = false;
+        this.scanRefused = undefined;
         this.host.state(true, true);
     }
 }

@@ -20,6 +20,8 @@ export interface HciGattEvents {
     removeListener(event: 'attError' | 'attSecurityRequired' | 'attSecurityResolved', listener: (address: string, info: AttErrorInfo) => void): unknown;
     /** ATT MTU of the link. */
     _mtu?: number;
+    /** ATT MTU noble asks the device for. */
+    _desired_mtu?: number;
 }
 /** An error response of the device to one of our requests. */
 export interface AttErrorInfo {

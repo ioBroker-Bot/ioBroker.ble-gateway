@@ -172,6 +172,85 @@ describe('GATT proxy', () => {
             expect(peripheral.connectOptions).to.deep.equal([{ mtu: 333 }, { mtu: 517 }, { mtu: 23 }]);
         });
 
+        describe('of an open link that noble adopted', () => {
+            let calls;
+            beforeEach(() => {
+                calls = [];
+                peripheral.state = 'connected';
+                const { connectAsync, disconnectAsync, discoverAllServicesAndCharacteristicsAsync } = peripheral;
+                peripheral.connectAsync = async options => {
+                    calls.push('connect');
+                    await connectAsync(options);
+                    peripheral.gatt._desired_mtu = options?.mtu ?? 256;
+                    peripheral.gatt._mtu = Math.min(peripheral.gatt._desired_mtu, peripheral.max ?? 517);
+                };
+                peripheral.disconnectAsync = async () => {
+                    calls.push('disconnect');
+                    await disconnectAsync();
+                };
+                peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+                    calls.push('discover');
+                    peripheral.onDiscover?.();
+                    return discoverAllServicesAndCharacteristicsAsync();
+                };
+            });
+            const link = (mtu, desired) => Object.assign(peripheral.gatt, { _mtu: mtu, _desired_mtu: desired });
+
+            it('replaces a link for which noble asked for less than requested', async () => {
+                link(256, 256);
+                const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+                expect(calls).to.deep.equal(['disconnect', 'connect', 'discover']);
+                expect(peripheral.connectOptions).to.deep.equal([{ mtu: 333 }]);
+                expect(r.mtu).to.equal(333);
+                expect(proxy.size).to.equal(1);
+            });
+
+            it('replaces it only once and reports what the device accepts', async () => {
+                link(256, 256);
+                peripheral.max = 300;
+                const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+                expect(calls).to.deep.equal(['disconnect', 'connect', 'discover']);
+                expect(r.mtu).to.equal(300);
+            });
+
+            it('waits for a running MTU exchange', async () => {
+                link(23, 256);
+                peripheral.onDiscover = () => {
+                    peripheral.onDiscover = undefined;
+                    peripheral.gatt._mtu = 256;
+                };
+                const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+                expect(calls).to.deep.equal(['discover', 'disconnect', 'connect', 'discover']);
+                expect(r.mtu).to.equal(333);
+            });
+
+            it('keeps the link if the device is the limit, the MTU suffices or none was requested', async () => {
+                for (const [mtu, desired, requested] of [[185, 256, 333], [333, 333, 333], [256, 256, 200], [256, 256, undefined]]) {
+                    calls.length = 0;
+                    peripheral.state = 'connected';
+                    link(mtu, desired);
+                    const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: requested });
+                    expect(calls).to.deep.equal(['discover']);
+                    expect(r.mtu).to.equal(mtu);
+                    await proxy.disconnectAll();
+                }
+            });
+
+            it('reports a failed second connect and leaves no connection behind', async () => {
+                link(256, 256);
+                peripheral.connectAsync = async () => {
+                    calls.push('connect');
+                    throw new Error('Disconnected 62');
+                };
+                await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 }).then(
+                    () => { throw new Error('must reject'); },
+                    e => expect(e.message).to.equal('Disconnected 62'),
+                );
+                expect(calls).to.deep.equal(['disconnect', 'connect']);
+                expect(proxy.size).to.equal(0);
+            });
+        });
+
         it('rejects an invalid MTU', async () => {
             let error;
             try {
