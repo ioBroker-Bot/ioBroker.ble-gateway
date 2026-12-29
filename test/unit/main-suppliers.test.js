@@ -434,7 +434,7 @@ describe('suppliers in the adapter', () => {
             adapter.handlePowerState('poweredOn');
             adapter.handlePowerState('poweredOff');
             adapter.checkScanAlive();
-            adapter.scanRestartedAt = Date.now();
+            adapter.restartedRefusedScan = true;
             adapter.sawAdvertisement = true;
             adapter.checkScanAlive();
             await adapter.restartForController('unexpected raw worker exit');
@@ -764,6 +764,121 @@ describe('suppliers in the adapter', () => {
     });
 
     // With the real scanner: it restarts the scan only after the adapter has handled the power state.
+    describe('scan watchdog', () => {
+        let now;
+        let scanner;
+        let since;
+        let restarts;
+        let terminated;
+        let refused;
+        const minutes = n => n * 60000;
+        const tick = async ms => {
+            // the adapter checks every 30 s
+            for (let t = 0; t < ms; t += 30000) {
+                now += 30000;
+                adapter.checkScanAlive();
+                await new Promise(resolve => setImmediate(resolve));
+            }
+        };
+        const heard = () => {
+            since = now;
+            adapter.handleAdvertisement({ address: ADDRESS, addressType: 'public', rssi: -50 });
+        };
+
+        beforeEach(() => {
+            now = since = 1000000;
+            Date.now = () => now;
+            restarts = [];
+            terminated = [];
+            refused = undefined;
+            scanner = {
+                silentMs: () => now - since,
+                refusedStatus: () => refused,
+                restart: async () => {
+                    restarts.push((now - 1000000) / 60000);
+                    since = now;
+                },
+            };
+            adapter.config.hciDevice = 0;
+            adapter.currentHci = 0;
+            adapter.scanner = scanner;
+            adapter.terminate = reason => terminated.push(reason);
+        });
+        afterEach(() => (adapter.scanner = undefined));
+
+        it('restarts only the scan, less and less often, when nothing is heard', async () => {
+            heard();
+            await tick(minutes(61));
+            expect(restarts).to.deep.equal([1, 3, 7, 15, 30, 45, 60]);
+            expect(terminated).to.deep.equal([]);
+            expect(adapter.logs.filter(l => /^(info|warn|error)/.test(l) && /scan/i.test(l))).to.deep.equal([]);
+        });
+
+        it('starts with one minute again after an advertisement', async () => {
+            await tick(minutes(5));
+            expect(restarts).to.deep.equal([1, 3]);
+            heard();
+            await tick(minutes(1));
+            expect(restarts).to.deep.equal([1, 3, 6]);
+            expect(terminated).to.deep.equal([]);
+        });
+
+        it('restarts the adapter when the controller refuses to scan again after a scan restart', async () => {
+            heard();
+            refused = 0x0c;
+            await tick(minutes(1));
+            expect(restarts).to.deep.equal([1]);
+            expect(terminated).to.deep.equal([]);
+            expect(adapter.logs.at(-1)).to.include('refuses to scan (HCI status 0x0c)');
+            await tick(minutes(1));
+            expect(terminated).to.deep.equal(['Bluetooth controller hci0 refuses to scan (HCI status 0x0c)']);
+        });
+
+        it('does not restart the adapter when the scan restart helped, or the controller has never scanned', async () => {
+            heard();
+            refused = 0x0c;
+            await tick(minutes(1));
+            refused = undefined;
+            await tick(minutes(10));
+            expect(terminated).to.deep.equal([]);
+            adapter.sawAdvertisement = false;
+            refused = 0x0c;
+            await tick(minutes(10));
+            expect(terminated).to.deep.equal([]);
+        });
+
+        it('gives a refusal long after a silent period its own scan restart first', async () => {
+            heard();
+            await tick(minutes(3));
+            refused = 0x0c;
+            await tick(minutes(1));
+            expect(restarts).to.deep.equal([1, 3, 4]);
+            expect(terminated).to.deep.equal([]);
+        });
+
+        it('restarts the adapter when the controller does not answer the scan restart', async () => {
+            let answer;
+            scanner.restart = () => new Promise(resolve => (answer = resolve));
+            scanner.silentMs = () => (answer ? 0 : now - since); // a stopped scan is not silent
+            await tick(minutes(1.5));
+            expect(terminated).to.deep.equal([]);
+            await tick(minutes(0.5));
+            expect(terminated).to.deep.equal(['Bluetooth controller hci0 has not answered the scan restart for 60 s']);
+            answer();
+        });
+
+        it('goes on after a scan restart that failed', async () => {
+            scanner.restart = async () => {
+                restarts.push(0);
+                since = now;
+                throw new Error('not powered on');
+            };
+            await tick(minutes(3));
+            expect(restarts).to.have.length(2);
+            expect(terminated).to.deep.equal([]);
+        });
+    });
+
     it('turns the connection indicator green again when a lost controller is back', async () => {
         const noble = new EventEmitter();
         noble._state = 'poweredOff';

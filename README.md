@@ -21,10 +21,13 @@ Other adapters subscribe with a packet filter (MAC, service UUID, name prefix, m
 - If a subscriber dies without unsubscribing, the gateway notices via its
   `system.adapter.<id>.alive` state and drops its subscriptions automatically.
 - If the controller drops off (USB dongles sometimes re-enumerate after a
-  firmware hang, often under a new `hciX`) and is not back within 15 s, or the
-  scan stops delivering advertisements even after a restart of the scan, the
+  firmware hang, often under a new `hciX`) and is not back within 15 s, the
   gateway restarts itself and opens the controller by its MAC again. Clients
   re-subscribe automatically.
+- If the scan delivers no advertisement for 60 s, only the scan is restarted,
+  and less and less often while nothing is heard (at most every 15 minutes): a
+  place with few devices is no error. The gateway restarts itself only if the
+  controller refuses to scan again after such a restart, or does not answer it.
 
 - Adapters that need to **talk** to a device (connect, read, write, notify) use
   the [GATT proxy](#gatt-proxy): the gateway holds the connection on their
@@ -374,6 +377,9 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
   Some devices require persistent Bluetooth pairing. Use the explicitly
   authorized `gattBond` feature when available, or pair the device through the
   operating system. The gateway does not initiate pairing automatically.
+- If a late link that the gateway takes over was opened with a smaller MTU than `gattConnect`
+  requests, the gateway closes it and connects once more. It keeps the link if
+  the device itself is the limit, or if no `mtu` was given.
 
 Pushed by the gateway to the owner (no answer expected):
 
@@ -485,6 +491,9 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
 -->
 ### **WORK IN PROGRESS**
 * (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.
+* (@GermanBluefox) The adapter no longer restarts itself where few Bluetooth devices are around: a silent scan is restarted at growing intervals, and the adapter only if the controller refuses to scan or does not answer (#80)
+* (@GermanBluefox) `gattConnect` connects once more if it takes over an open link with a smaller MTU than requested; before, long writes could fail, e.g. the handshake of an Easee charger (#81)
+* (@GermanBluefox) A subscription without a filter is no longer logged as a warning, only at debug level (#83)
 
 ### 0.5.2 (2026-12-28)
 * (@GermanBluefox) New logo: the adapter used the logo of the wattcycle adapter by mistake

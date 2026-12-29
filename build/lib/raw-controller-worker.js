@@ -49,6 +49,7 @@ function createWorkerRuntime(noble, emit, connectionIdOffset = 0, recentMtu) {
             type: 'state',
             powerState: scanner.getPowerState(),
             scanning: scanner.isScanning(),
+            scanRefused: scanner.refusedStatus(),
             holding: gatt.isHoldingScan(),
             connections: gatt.list(),
         });

@@ -27,7 +27,14 @@ export type WorkerEvent =
     | { type: 'log'; level: 'info' | 'warn' | 'error' | 'debug'; message: string }
     | { type: 'advertisement'; adv: Advertisement }
     | { type: 'push'; owner: string; command: string; message: unknown }
-    | { type: 'state'; powerState: string; scanning: boolean; holding: boolean; connections: GattConnectionInfo[] };
+    | {
+          type: 'state';
+          powerState: string;
+          scanning: boolean;
+          scanRefused?: number;
+          holding: boolean;
+          connections: GattConnectionInfo[];
+      };
 
 export interface WorkerRuntime {
     waitPoweredOn(): Promise<void>;
@@ -71,6 +78,7 @@ export function createWorkerRuntime(
             type: 'state',
             powerState: scanner.getPowerState(),
             scanning: scanner.isScanning(),
+            scanRefused: scanner.refusedStatus(),
             holding: gatt.isHoldingScan(),
             connections: gatt.list(),
         });

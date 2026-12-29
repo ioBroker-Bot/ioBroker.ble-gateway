@@ -10,6 +10,7 @@ export interface LocalScanner {
     isPoweredOn(): boolean;
     isScanning(): boolean;
     silentMs(): number;
+    refusedStatus(): number | undefined;
     waitPoweredOn(timeoutMs?: number): Promise<void>;
     start(handler: AdvertisementHandler): Promise<void>;
     stop(): Promise<void>;
@@ -36,6 +37,7 @@ export declare class RawControllerClient implements LocalGatt, LocalScanner {
     private connectionIdOffset;
     private powerState;
     private scanning;
+    private scanRefused?;
     private holding;
     private connections;
     private onAdvertisement?;
@@ -50,6 +52,7 @@ export declare class RawControllerClient implements LocalGatt, LocalScanner {
     isPoweredOn(): boolean;
     isScanning(): boolean;
     silentMs(): number;
+    refusedStatus(): number | undefined;
     waitPoweredOn(): Promise<void>;
     start(handler: AdvertisementHandler): Promise<void>;
     stop(): Promise<void>;

@@ -30,6 +30,7 @@ export type WorkerEvent = {
     type: 'state';
     powerState: string;
     scanning: boolean;
+    scanRefused?: number;
     holding: boolean;
     connections: GattConnectionInfo[];
 };

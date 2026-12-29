@@ -22,8 +22,10 @@ const ALIVE_PREFIX = 'system.adapter.';
 const ALIVE_SUFFIX = '.alive';
 // A peripheral seen this recently can be connected without scanning for it first.
 const PERIPHERAL_FRESH_MS = 30000;
-// A running scan without a single advertisement for this long is restarted.
+// A running scan without a single advertisement for this long is restarted. If the
+// air stays silent, the time doubles with every restart up to the maximum.
 const SCAN_SILENCE_MS = 60000;
+const SCAN_SILENCE_MAX_MS = 15 * 60000;
 // A controller that stays lost this long makes the adapter restart itself.
 const POWER_LOSS_RESTART_MS = 15000;
 // Poll only BlueZ status while another client owns the released controller.
@@ -228,7 +230,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     wasPoweredOn = false;
     powerLossTimer;
     sawAdvertisement = false;
-    scanRestartedAt = 0;
+    // Watchdog of the scan (see checkScanAlive).
+    scanSilenceLimit = SCAN_SILENCE_MS;
+    scanRestartPendingSince = 0;
+    restartedRefusedScan = false;
     // key = `${subscriberId}::${subscriptionId}`
     subscriptions = new Map();
     subscriptionTable = new subscription_table_1.SubscriptionTable(this.subscriptions);
@@ -262,7 +267,6 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     // gattConnect calls waiting for a device to advertise, per lowercased MAC.
     discoveries = new Map();
     pruneTimer;
-    scanSilenceWarned = false;
     constructor(options = {}) {
         super({
             ...options,
@@ -1003,40 +1007,61 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             this.controllerRestartPending = false;
         }
     }
-    // Watchdog: the controller can refuse "scan enable" while noble believes it
-    // scans — then nothing arrives at all, for every subscriber. Restart the
-    // scan; if that does not help either (and devices were seen before, so the
-    // air is not simply empty), restart the adapter.
+    // Watchdog for a scan that delivers nothing at all. Without an error of the
+    // controller this can be a place with few devices, so only the scan is
+    // restarted, less and less often. The adapter restarts itself only if the
+    // controller does not work: it does not answer the commands of the scan
+    // restart, or it refuses to scan again after it (and scanned before, so
+    // that a controller which never scans does not cause endless restarts).
     checkScanAlive() {
         if (!this.canRecoverController()) {
             return;
         }
-        const silent = this.scanner?.silentMs() ?? 0;
-        if (silent < SCAN_SILENCE_MS) {
+        const scanner = this.scanner;
+        if (!scanner) {
             return;
         }
-        if (this.scanRestartedAt && this.sawAdvertisement) {
-            void this.restartForController(`scan delivers no advertisements for ${Math.round(silent / 1000)} s`);
+        if (this.scanRestartPendingSince) {
+            const waiting = Date.now() - this.scanRestartPendingSince;
+            if (waiting >= SCAN_SILENCE_MS) {
+                void this.restartForController(`controller hci${this.currentHci} has not answered the scan restart for ${Math.round(waiting / 1000)} s`);
+            }
             return;
         }
-        this.scanRestartedAt = Date.now();
-        const msg = `No BLE advertisement for ${Math.round(silent / 1000)} s — restarting the scan`;
-        if (this.scanSilenceWarned) {
-            this.log.debug(msg);
+        const refused = scanner.refusedStatus();
+        const silent = scanner.silentMs();
+        if (silent < (refused === undefined ? this.scanSilenceLimit : SCAN_SILENCE_MS)) {
+            return;
+        }
+        if (refused === undefined) {
+            this.restartedRefusedScan = false;
+            this.scanSilenceLimit = Math.min(this.scanSilenceLimit * 2, SCAN_SILENCE_MAX_MS);
+            this.log.debug(`No BLE advertisement for ${Math.round(silent / 1000)} s, restarting the scan`);
         }
         else {
-            this.log.warn(msg);
-            this.scanSilenceWarned = true;
+            const reason = `controller hci${this.currentHci} refuses to scan (HCI status 0x${refused.toString(16).padStart(2, '0')})`;
+            if (this.restartedRefusedScan && this.sawAdvertisement) {
+                void this.restartForController(reason);
+                return;
+            }
+            this.log[this.restartedRefusedScan ? 'debug' : 'warn'](`Bluetooth ${reason}, restarting the scan`);
+            this.restartedRefusedScan = true;
         }
-        void this.scanner?.restart().catch(e => this.log.debug(`Scan restart failed: ${e.message}`));
+        this.scanRestartPendingSince = Date.now();
+        void scanner
+            .restart()
+            .catch(e => this.log.debug(`Scan restart failed: ${e.message}`))
+            .finally(() => {
+            this.scanRestartPendingSince = 0;
+        });
     }
     handleAdvertisement(adv, peripheral) {
         if (this.rawRecoveryRequired || this.rawResumeDeferred) {
             return;
         }
-        this.scanSilenceWarned = false;
         this.sawAdvertisement = true;
-        this.scanRestartedAt = 0;
+        this.scanSilenceLimit = SCAN_SILENCE_MS;
+        this.restartedRefusedScan = false;
         if (peripheral) {
             this.peripherals.set(adv.address, { peripheral, lastSeen: Date.now() });
             const waiters = this.discoveries.get(adv.address);
@@ -2009,7 +2034,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             filter.namePrefixes = filter.namePrefixes.map(p => String(p).toLowerCase());
         }
         if (isEmptyFilter(filter)) {
-            this.log.warn(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
+            // Intended by clients that discover devices, e.g. radar2
+            this.log.debug(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
         }
         const minIntervalMs = Math.max(0, parseInt(msg.minIntervalMs, 10) || 0);
         const key = `${subscriberId}::${msg.subscriptionId}`;

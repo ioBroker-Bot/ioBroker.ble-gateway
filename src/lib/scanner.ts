@@ -49,6 +49,7 @@ export class BleScanner {
     private scanning = false;
     // What onScanningChange was last called for.
     private reportedScanning = false;
+    private reportedRefusal: number | undefined;
     private wanted = false;
     private suspendCount = 0;
     // The last stop was a pause (suspend) — the next start is logged as "resumed".
@@ -61,6 +62,9 @@ export class BleScanner {
     // For the watchdog: when the current scan started and when the last advertisement came.
     private scanStartedAt = 0;
     private lastAdvAt = 0;
+    // HCI status of the last "scan enable" command since the scan was started.
+    private enableStatus = 0;
+    private watchedHci: unknown;
 
     /**
      * @param noble noble instance
@@ -68,6 +72,7 @@ export class BleScanner {
      * @param timers timers of the adapter
      * @param onScanningChange called after the scan started or stopped for whatever reason, e.g. when it
      * runs again after a power loss. Not called for a stop that the same step undoes (restart).
+     * Also called when the controller refuses the scan or accepts it again, see refusedStatus().
      */
     public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, onScanningChange?: () => void) {
         this.noble = noble;
@@ -146,14 +151,23 @@ export class BleScanner {
 
     /**
      * How long the running scan has delivered no advertisement at all, in ms
-     * (0 while not scanning). A controller can refuse "scan enable" while noble
-     * still believes it scans — then nothing arrives and only a restart helps.
+     * (0 while not scanning).
      */
     public silentMs(): number {
         if (!this.scanning) {
             return 0;
         }
         return Date.now() - Math.max(this.scanStartedAt, this.lastAdvAt);
+    }
+
+    /**
+     * HCI status with which the controller refused to scan although noble
+     * believes it scans; undefined if it did not refuse. noble takes the answer
+     * to the "scan disable" it sends first for the start of the scan and ignores
+     * an error of the "scan enable" that follows.
+     */
+    public refusedStatus(): number | undefined {
+        return this.scanning && this.enableStatus ? this.enableStatus : undefined;
     }
 
     /** Stop and start the running scan again (no-op if it is not running). */
@@ -209,10 +223,28 @@ export class BleScanner {
     }
 
     private reportScanning(): void {
-        if (this.reportedScanning !== this.scanning) {
+        const refusal = this.refusedStatus();
+        if (this.reportedScanning !== this.scanning || this.reportedRefusal !== refusal) {
             this.reportedScanning = this.scanning;
+            this.reportedRefusal = refusal;
             this.onScanningChange?.();
         }
+    }
+
+    // noble creates its HCI layer late, so this is called before every start.
+    private watchEnableStatus(): void {
+        const hci = this.noble._bindings?._hci;
+        if (typeof hci?.on !== 'function' || hci === this.watchedHci) {
+            return;
+        }
+        this.watchedHci = hci;
+        hci.on('leScanEnableSet', (status: number) => {
+            this.enableStatus = status;
+            // While the scan is stopped or started, the step reports at its end.
+            if (this.scanning) {
+                this.reportScanning();
+            }
+        });
     }
 
     private async sync(): Promise<void> {
@@ -273,6 +305,8 @@ export class BleScanner {
             );
         };
         this.noble.on('discover', this.onDiscover);
+        this.watchEnableStatus();
+        this.enableStatus = 0;
         try {
             await this.noble.startScanningAsync([], true);
         } catch (e) {
@@ -281,13 +315,8 @@ export class BleScanner {
         }
         this.scanning = true;
         this.scanStartedAt = Date.now();
-        // Pauses around a GATT connect are routine — keep them out of the info log.
-        if (this.pausedLogged) {
-            this.pausedLogged = false;
-            this.log.debug('BLE scan resumed');
-        } else {
-            this.log.info('BLE scan started');
-        }
+        this.log.debug(this.pausedLogged ? 'BLE scan resumed' : 'BLE scan started');
+        this.pausedLogged = false;
     }
 
     private detachDiscover(): void {
@@ -310,13 +339,8 @@ export class BleScanner {
         this.scanning = false;
         try {
             await this.noble.stopScanningAsync();
-            if (this.wanted && this.suspendCount > 0) {
-                this.pausedLogged = true;
-                this.log.debug('BLE scan paused');
-            } else {
-                this.pausedLogged = false;
-                this.log.info('BLE scan stopped');
-            }
+            this.pausedLogged = this.wanted && this.suspendCount > 0;
+            this.log.debug(this.pausedLogged ? 'BLE scan paused' : 'BLE scan stopped');
         } catch {
             // ignore
         }

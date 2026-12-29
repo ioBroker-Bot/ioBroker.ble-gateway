@@ -39,6 +39,18 @@ function requestedMtu(value) {
     }
     return Math.min(Math.max(n, noble_hci_patch_1.ATT_DEFAULT_MTU), noble_hci_patch_1.ATT_MAX_MTU);
 }
+/**
+ * True if only a new link can get the requested MTU: the link has less, and
+ * not because of the device, which accepted all that noble asked for.
+ */
+function needsNewLink(peripheral, requested) {
+    if (requested === undefined) {
+        return false;
+    }
+    const negotiated = linkMtu(peripheral);
+    const asked = Number((0, noble_hci_patch_1.getHciGatt)(peripheral)?._desired_mtu);
+    return negotiated < requested && !(negotiated < asked);
+}
 /** ATT MTU noble uses for the link of a connected peripheral. */
 function linkMtu(peripheral) {
     const n = Number((0, noble_hci_patch_1.getHciGatt)(peripheral)?._mtu ?? peripheral?.mtu);
@@ -154,45 +166,63 @@ class GattProxy {
             this.connecting.delete(address);
         }
     }
-    async doConnect(owner, address, peripheral, connectMs, mtu) {
-        if (peripheral.state === 'connected') {
-            // No connection of ours uses this address (connect() checked that),
-            // yet noble holds a link: the controller reported an earlier
-            // connect as failed (e.g. HCI 0x02) and completed it a moment
-            // later, and noble adopted it. Use that link — connecting again
-            // would only fail with "Peripheral already connected". Its MTU
-            // was negotiated already and cannot change.
-            this.host.clearRequestedMtu?.(address);
-            this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
-        }
-        else {
-            this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
-            const settleMtu = this.host.rememberRequestedMtu?.(address, mtu, connectMs);
-            try {
-                await this.withTimeout(
-                // noble requests the MTU right after the link is up (default 256)
-                Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
-                settleMtu?.(true);
-            }
-            catch (e) {
-                // A failed native connect can still yield a late successful
-                // completion. Keep its explicit intent briefly, scoped to this address.
-                settleMtu?.(false);
-                throw e;
-            }
-        }
-        let discovered;
+    async openLink(owner, address, peripheral, connectMs, mtu) {
+        this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
+        const settleMtu = this.host.rememberRequestedMtu?.(address, mtu, connectMs);
         try {
-            discovered = await this.withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), SERVICES_TIMEOUT_MS, `Service discovery timeout for ${address}`);
+            await this.withTimeout(
+            // noble requests the MTU right after the link is up (default 256)
+            Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
+            settleMtu?.(true);
+        }
+        catch (e) {
+            // A failed native connect can still yield a late successful
+            // completion. Keep its explicit intent briefly, scoped to this address.
+            settleMtu?.(false);
+            throw e;
+        }
+    }
+    /** Service discovery of an open link; closes the link if it fails. */
+    async discover(address, peripheral) {
+        try {
+            const discovered = await this.withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), SERVICES_TIMEOUT_MS, `Service discovery timeout for ${address}`);
+            return discovered ?? {};
         }
         catch (e) {
             await this.withTimeout(Promise.resolve(peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, 'disconnect timeout').catch(() => undefined);
             throw e;
         }
+    }
+    async doConnect(owner, address, peripheral, connectMs, mtu) {
+        let discovered;
+        if (peripheral.state === 'connected') {
+            // No connection of ours uses this address (connect() checked that),
+            // yet noble holds a link: the controller reported an earlier
+            // connect as failed (e.g. HCI 0x02) and completed it a moment
+            // later, and noble adopted it. Use that link — connecting again
+            // would only fail with "Peripheral already connected".
+            this.host.clearRequestedMtu?.(address);
+            this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
+            // Its MTU is negotiated once and cannot change. If noble asked for
+            // less than the owner wants, replace the link, once. The exchange
+            // can still be running; it is done after the service discovery.
+            if (!needsNewLink(peripheral, mtu)) {
+                discovered = await this.discover(address, peripheral);
+            }
+            if (needsNewLink(peripheral, mtu)) {
+                discovered = undefined;
+                this.host.log.debug(`gatt: the open link to ${address} has MTU ${linkMtu(peripheral)} instead of ${mtu}, connecting again`);
+                await this.withTimeout(Promise.resolve(peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, `Disconnect timeout for ${address}`);
+            }
+        }
+        if (!discovered) {
+            await this.openLink(owner, address, peripheral, connectMs, mtu);
+            discovered = await this.discover(address, peripheral);
+        }
         const id = `gatt${++this.counter}`;
         const characteristics = [];
         const chars = new Map();
-        for (const ch of discovered?.characteristics || []) {
+        for (const ch of discovered.characteristics || []) {
             const uuid = (0, uuid_1.normalizeUuid)(String(ch.uuid));
             const serviceUuid = (0, uuid_1.normalizeUuid)(String(ch._serviceUuid || ''));
             characteristics.push({
