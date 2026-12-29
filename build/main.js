@@ -2034,7 +2034,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             filter.namePrefixes = filter.namePrefixes.map(p => String(p).toLowerCase());
         }
         if (isEmptyFilter(filter)) {
-            this.log.warn(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
+            // Intended by clients that discover devices, e.g. radar2
+            this.log.debug(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
         }
         const minIntervalMs = Math.max(0, parseInt(msg.minIntervalMs, 10) || 0);
         const key = `${subscriberId}::${msg.subscriptionId}`;

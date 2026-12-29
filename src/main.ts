@@ -2247,7 +2247,8 @@ class BleGatewayAdapter extends Adapter {
             filter.namePrefixes = filter.namePrefixes.map(p => String(p).toLowerCase());
         }
         if (isEmptyFilter(filter)) {
-            this.log.warn(
+            // Intended by clients that discover devices, e.g. radar2
+            this.log.debug(
                 `Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`,
             );
         }

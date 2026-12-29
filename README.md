@@ -493,6 +493,7 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
 * (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.
 * (@GermanBluefox) The adapter no longer restarts itself where few Bluetooth devices are around: a silent scan is restarted at growing intervals, and the adapter only if the controller refuses to scan or does not answer (#80)
 * (@GermanBluefox) `gattConnect` connects once more if it takes over an open link with a smaller MTU than requested; before, long writes could fail, e.g. the handshake of an Easee charger (#81)
+* (@GermanBluefox) A subscription without a filter is no longer logged as a warning, only at debug level (#83)
 
 ### 0.5.2 (2026-12-28)
 * (@GermanBluefox) New logo: the adapter used the logo of the wattcycle adapter by mistake
