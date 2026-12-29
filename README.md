@@ -489,7 +489,7 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 0.6.0 (2026-12-29)
 * (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.
 * (@GermanBluefox) The adapter no longer restarts itself where few Bluetooth devices are around: a silent scan is restarted at growing intervals, and the adapter only if the controller refuses to scan or does not answer (#80)
 * (@GermanBluefox) `gattConnect` connects once more if it takes over an open link with a smaller MTU than requested; before, long writes could fail, e.g. the handshake of an Easee charger (#81)
@@ -514,10 +514,6 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
 * (@Apollon77) Fixed a scan subscription that stayed active when the `unsubscribe` arrived while the `subscribe` waited for the Bluetooth controller
 * (@Apollon77) Fixed a failed `subscribe` that put back a subscription whose own `subscribe` had not finished
 * (@Apollon77) Fixed the client throwing on an invalid gateway message, and a subscription that kept sending packets after the client removed it
-
-### 0.4.0 (2026-12-21)
-* (@GermanBluefox) GATT proxy: new command `gattWriteAndSubscribe` writes a characteristic and subscribes to another one on the write response, in one step on the own controller and in the app of a remote radio. Matter devices need it for their handshake (BTP). `getStatus` lists it in `features`, `gattConnect` accepts `writeAndSubscribe` to pass over radios that cannot do it
-* (@GermanBluefox) `unsubscribe` without a subscription id also closes the GATT connections made through remote radios
 
 Older changes are in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
